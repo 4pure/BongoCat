@@ -3,7 +3,6 @@
 
 #ifdef __APPLE__
 #include <ApplicationServices/ApplicationServices.h>
-#include <AppKit/AppKit.h>
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +27,6 @@ typedef struct MacInputState {
     char name[BONGO_CAT_INPUT_KEY_STATE_CAP][BONGO_CAT_ID_CAP];
     atomic_bool supported;
     atomic_bool stop_requested;
-    id wake_observer;
 } MacInputState;
 
 static atomic_bool global_supported = ATOMIC_VAR_INIT(false);
@@ -169,26 +167,6 @@ static CGEventRef event_tap(CGEventTapProxy proxy, CGEventType type,
     return event;
 }
 
-static void register_wake_observer(MacInputState *state) {
-    if (!state || state->wake_observer) return;
-    MacInputState *captured = state;
-    state->wake_observer = [[NSWorkspace sharedWorkspace].notificationCenter
-        addObserverForName:NSWorkspaceDidWakeNotification
-        object:nil queue:nil usingBlock:^(NSNotification *note) {
-            (void)note;
-            /* Sleep/wake commonly drops key-up; flush then re-enable the tap. */
-            release_all_tracked_keys(captured);
-            if (captured->tap) CGEventTapEnable(captured->tap, true);
-        }];
-}
-
-static void unregister_wake_observer(MacInputState *state) {
-    if (!state || !state->wake_observer) return;
-    [[NSWorkspace sharedWorkspace].notificationCenter
-        removeObserver:state->wake_observer];
-    state->wake_observer = nil;
-}
-
 static int SDLCALL input_thread(void *userdata) {
     MacInputState *state = userdata;
     @autoreleasepool {
@@ -206,10 +184,13 @@ static int SDLCALL input_thread(void *userdata) {
             state->loop = CFRunLoopGetCurrent(); CFRetain(state->loop);
             CFRunLoopAddSource(state->loop, state->source, kCFRunLoopCommonModes);
             CGEventTapEnable(state->tap, true);
-            register_wake_observer(state);
             atomic_store(&state->supported, true);
             atomic_store(&global_supported, true);
         }
+#ifdef BONGO_CAT_STICKYFIX_BUILD_DYLIB
+        fprintf(stderr, "stickyfix: event tap %s\n",
+            state->tap ? "created" : "FAILED");
+#endif
         SDL_SignalSemaphore(state->ready);
         if (!atomic_load(&state->supported)) SDL_LogWarn(
             SDL_LOG_CATEGORY_APPLICATION,
@@ -219,8 +200,10 @@ static int SDLCALL input_thread(void *userdata) {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode,
                 BONGO_CAT_MACOS_RECONCILE_INTERVAL_MS / 1000.0, true);
             reconcile_held_keys(state);
+            /* Re-enable if macOS disabled the tap (timeout / user input). */
+            if (state->tap && !CGEventTapIsEnabled(state->tap))
+                CGEventTapEnable(state->tap, true);
         }
-        unregister_wake_observer(state);
         release_all_tracked_keys(state);
         if (state->source) CFRelease(state->source);
         if (state->tap) CFRelease(state->tap);
@@ -231,9 +214,14 @@ static int SDLCALL input_thread(void *userdata) {
 }
 
 bool bongo_cat_macos_input_start(BongoCatPlatform *platform, BongoCatError *error) {
+    bool listen_ok = true;
     if (@available(macOS 10.15, *)) {
-        if (!CGPreflightListenEventAccess()) CGRequestListenEventAccess();
+        listen_ok = CGPreflightListenEventAccess();
+        if (!listen_ok) CGRequestListenEventAccess();
     }
+#ifdef BONGO_CAT_STICKYFIX_BUILD_DYLIB
+    fprintf(stderr, "stickyfix: input_start begin preflight=%d\n", listen_ok ? 1 : 0);
+#endif
     MacInputState *state = calloc(1, sizeof(*state));
     if (!state) {
         bongo_cat_error_set(error, BONGO_CAT_ERROR_MEMORY,
@@ -243,6 +231,8 @@ bool bongo_cat_macos_input_start(BongoCatPlatform *platform, BongoCatError *erro
 #ifdef BONGO_CAT_STICKYFIX_BUILD_DYLIB
     SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
         "stickyfix: macOS keyboard reconcile enabled (tap-disable flush + OS key-state sync)");
+    fprintf(stderr,
+        "stickyfix: macOS keyboard reconcile enabled (tap-disable flush + OS key-state sync)\n");
 #endif
     state->platform = platform;
     atomic_init(&state->supported, false);
