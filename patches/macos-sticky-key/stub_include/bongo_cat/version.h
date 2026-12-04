@@ -1,0 +1,7 @@
+#ifndef BONGO_CAT_VERSION_H
+#define BONGO_CAT_VERSION_H
+
+#define BONGO_CAT_VERSION "1.14.0-stickyfix"
+#define BONGO_CAT_VERSION_DISPLAY "v" BONGO_CAT_VERSION
+
+#endif
