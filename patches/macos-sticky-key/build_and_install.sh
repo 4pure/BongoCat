@@ -76,18 +76,10 @@ cat > "$LAUNCH_AGENT" <<EOF
 </plist>
 EOF
 
-cat > "$OUT_DIR/open-bongocat-stickyfix.sh" <<EOF
-#!/usr/bin/env bash
-# Dock / open -a strip DYLD_*; use this (or LaunchAgent) for a patched launch.
-export DYLD_INSERT_LIBRARIES="$DYLIB_PATH"
-# Detach from caller so SIGHUP from a closing terminal cannot take us down.
-nohup "$BIN" "\$@" >>"$LOG_OUT" 2>>"$LOG_ERR" &
-disown || true
-echo "started pid=\$!"
-EOF
-chmod +x "$OUT_DIR/open-bongocat-stickyfix.sh"
-cp -f "$OUT_DIR/open-bongocat-stickyfix.sh" "$PATCH_DIR/open-bongocat-stickyfix.sh"
+# Portable helper lives in the repo; copy into out/ for convenience.
 chmod +x "$PATCH_DIR/open-bongocat-stickyfix.sh"
+cp -f "$PATCH_DIR/open-bongocat-stickyfix.sh" "$OUT_DIR/open-bongocat-stickyfix.sh"
+chmod +x "$OUT_DIR/open-bongocat-stickyfix.sh"
 
 : >"$LOG_OUT"
 : >"$LOG_ERR"
