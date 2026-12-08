@@ -24,6 +24,8 @@ enum {
     STICKYFIX_KEY_CAP = 256,
     STICKYFIX_RECONCILE_INTERVAL_MS = 25,
     STICKYFIX_RECONCILE_GRACE_MS = 50,
+    STICKYFIX_SLEEP_GAP_S = 2,
+    STICKYFIX_ORPHAN_SWEEP_TICKS = 200, /* ~5s at 25ms */
     STICKYFIX_CAPSLOCK_CODE = 57
 };
 
@@ -43,6 +45,8 @@ typedef struct StickyTap {
 static StickyTap g_sticky;
 static volatile bool g_active = false;
 static RealCGEventTapCreateFn g_real_create = NULL;
+static CFAbsoluteTime g_last_timer_fire = 0;
+static unsigned g_timer_ticks = 0;
 
 static void stickyfix_log(const char *msg) {
     fprintf(stderr, "stickyfix: %s\n", msg);
@@ -94,13 +98,48 @@ static void reconcile(StickyTap *state, CGEventTapProxy proxy) {
     }
 }
 
+/* When our tracker lost a key but BongoCat still holds an overlay, edge-deduped
+ * KeyUp is safe: stock input_edge no-ops if already up. */
+static void orphan_sweep(StickyTap *state, CGEventTapProxy proxy) {
+    if (!state || !state->original) return;
+    for (unsigned code = 0; code < STICKYFIX_KEY_CAP; ++code) {
+        if (code == STICKYFIX_CAPSLOCK_CODE) continue;
+        if (key_physically_down((CGKeyCode)code)) continue;
+        if (!state->key_down[code]) {
+            CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, false);
+            if (!up) continue;
+            state->original(proxy, kCGEventKeyUp, up, state->userdata);
+            CFRelease(up);
+        } else {
+            emit_key_up(state, proxy, (CGKeyCode)code);
+        }
+    }
+}
+
 static void timer_cb(CFRunLoopTimerRef timer, void *info) {
     (void)timer;
     StickyTap *state = (StickyTap *)info;
     if (!state || !g_active) return;
+
+    CFAbsoluteTime now = now_abs();
+    /* Sleep/wake (or a stalled runloop) often drops key-ups without a tap-disable
+     * callback. Flush aggressively when the timer gap is large. */
+    if (g_last_timer_fire > 0 &&
+        (now - g_last_timer_fire) >= (CFAbsoluteTime)STICKYFIX_SLEEP_GAP_S) {
+        stickyfix_log("timer gap flush (sleep/wake or stall)");
+        release_all(state, NULL);
+        orphan_sweep(state, NULL);
+    }
+    g_last_timer_fire = now;
+
     reconcile(state, NULL);
-    if (state->tap && !CGEventTapIsEnabled(state->tap))
+    if ((++g_timer_ticks % STICKYFIX_ORPHAN_SWEEP_TICKS) == 0)
+        orphan_sweep(state, NULL);
+
+    if (state->tap && !CGEventTapIsEnabled(state->tap)) {
+        stickyfix_log("re-enabling disabled event tap");
         CGEventTapEnable(state->tap, true);
+    }
 }
 
 static CGEventRef sticky_tap_cb(CGEventTapProxy proxy, CGEventType type,
@@ -180,6 +219,8 @@ static CFMachPortRef sticky_CGEventTapCreate(
 
     g_sticky.tap = port;
     g_active = true;
+    g_last_timer_fire = 0;
+    g_timer_ticks = 0;
 
     CFTimeInterval interval = STICKYFIX_RECONCILE_INTERVAL_MS / 1000.0;
     CFRunLoopTimerContext ctx = {0, &g_sticky, NULL, NULL, NULL};
